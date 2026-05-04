@@ -8,7 +8,7 @@ A production-grade AI support chatbot backend built with FastAPI, Google ADK, Ch
 
 ## Demo
 
-> Full walkthrough video: [Loom Video Link]
+> Full walkthrough video: [https://www.loom.com/share/62883485323c464d9e271ac3e2fbabd7]
 
 ---
 
