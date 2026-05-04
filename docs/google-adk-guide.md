@@ -1,4 +1,4 @@
----
+<!-- ---
 title: Google ADK (Agent Development Kit) — Concepts and Implementation Guide
 product_area: reference
 tags: [adk, agents, tools, orchestration, google]
@@ -360,4 +360,4 @@ async def main():
 asyncio.run(main())
 ```
 
-Run this to verify your ADK setup before building the full pipeline.
+Run this to verify your ADK setup before building the full pipeline. -->

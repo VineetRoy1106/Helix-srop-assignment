@@ -1,19 +1,15 @@
-"""
-Typed exceptions and RFC 7807 problem detail responses.
-
-Add FastAPI exception handlers in main.py:
-    app.add_exception_handler(HelixError, helix_error_handler)
-"""
+"""Typed exceptions and RFC 7807 problem detail responses."""
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
 
 class HelixError(Exception):
     """Base for all domain errors. Carries a stable error code."""
+
     status_code: int = 500
     error_code: str = "INTERNAL_ERROR"
 
-    def __init__(self, detail: str = ""):
+    def __init__(self, detail: str = "") -> None:
         self.detail = detail
         super().__init__(detail)
 
@@ -36,6 +32,11 @@ class UpstreamTimeoutError(HelixError):
 class RateLimitedError(HelixError):
     status_code = 429
     error_code = "RATE_LIMITED"
+
+
+class IdempotencyConflictError(HelixError):
+    status_code = 409
+    error_code = "IDEMPOTENCY_CONFLICT"
 
 
 async def helix_error_handler(request: Request, exc: HelixError) -> JSONResponse:

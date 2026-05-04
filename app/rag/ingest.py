@@ -1,82 +1,157 @@
-"""
-RAG ingest CLI.
 
-Usage:
-    python -m app.rag.ingest --path docs/
-    python -m app.rag.ingest --path docs/ --chunk-size 512 --chunk-overlap 64
-
-Reads markdown files, chunks them, embeds, and writes to the vector store.
-
-TODO for candidate: implement chunking and embedding logic.
-"""
 import argparse
 import asyncio
+import hashlib
+import logging
+import re
 from pathlib import Path
+from typing import Any
+
+import chromadb
+import yaml
+from sentence_transformers import SentenceTransformer
+
+from app.settings import settings
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ✅ Local embedding model (stable, no API issues)
+model = SentenceTransformer("all-MiniLM-L6-v2")
 
 
-def chunk_markdown(text: str, chunk_size: int = 512, overlap: int = 64) -> list[str]:
-    """
-    Split markdown text into overlapping chunks.
-
-    Design considerations:
-    - Simple character splitting is fast but breaks mid-sentence.
-    - Sentence-aware splitting is better for retrieval quality.
-    - Heading-aware splitting (split on ## / ###) keeps sections coherent.
-    - Overlap helps preserve context at chunk boundaries.
-
-    Choose an approach and document why in the README.
-    """
-    # TODO: implement
-    raise NotImplementedError("Implement chunk_markdown()")
+# ------------------------
+# Chunking
+# ------------------------
+def extract_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    match = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+    if not match:
+        return {}, text
+    try:
+        metadata = yaml.safe_load(match.group(1)) or {}
+    except yaml.YAMLError:
+        metadata = {}
+    return metadata, text[match.end():]
 
 
-def extract_metadata(file_path: Path, text: str) -> dict:
-    """
-    Extract metadata from a markdown file's frontmatter.
+def chunk_by_heading(text: str, max_chars: int = 800) -> list[str]:
+    sections = re.split(r"\n(?=#{2,3} )", text)
+    chunks = []
 
-    Expected frontmatter format:
-        ---
-        title: Deploy Keys
-        product_area: security
-        tags: [keys, secrets]
-        ---
+    for section in sections:
+        s = section.strip()
+        if not s:
+            continue
 
-    Returns a dict suitable for vector store metadata filtering.
-    """
-    # TODO: implement
-    raise NotImplementedError("Implement extract_metadata()")
+        if len(s) <= max_chars:
+            chunks.append(s)
+        else:
+            sentences = re.split(r"(?<=[.!?])\s+", s)
+            curr, curr_len = [], 0
+
+            for sent in sentences:
+                if curr_len + len(sent) > max_chars and curr:
+                    chunks.append(" ".join(curr))
+                    curr, curr_len = [], 0
+                curr.append(sent)
+                curr_len += len(sent)
+
+            if curr:
+                chunks.append(" ".join(curr))
+
+    return [c for c in chunks if c.strip()]
+
+def make_chunk_id(file_path: str, chunk_index: int) -> str:
+    """Deterministic chunk ID — re-ingest never duplicates."""
+    raw = f"{file_path}::{chunk_index}"
+    return "chunk_" + hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-async def ingest_directory(docs_path: Path, chunk_size: int, chunk_overlap: int) -> None:
-    """
-    Walk docs_path, chunk and embed every .md file, upsert into vector store.
+# ------------------------
+# Embeddings
+# ------------------------
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    return model.encode(texts, normalize_embeddings=True).tolist()
 
-    Design considerations:
-    - Generate a stable chunk_id (e.g. sha256(file + chunk_index)) for deduplication.
-    - Run embeddings in batches to avoid rate limiting.
-    - Print progress so the user can see what's happening.
-    """
-    md_files = list(docs_path.rglob("*.md"))
-    print(f"Found {len(md_files)} markdown files in {docs_path}")
 
-    for file_path in md_files:
+async def embed_in_batches(texts: list[str], batch_size: int = 64):
+    out = []
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i : i + batch_size]
+        emb = await asyncio.to_thread(embed_texts, batch)
+        out.extend(emb)
+    return out
+
+
+# ------------------------
+# Ingestion
+# ------------------------
+async def ingest_directory(docs_path: Path, chunk_size: int):
+    chroma_client = chromadb.PersistentClient(
+        path=settings.chroma_persist_dir
+    )
+
+    collection = chroma_client.get_or_create_collection(
+        name="helix_docs",
+        metadata={"hnsw:space": "cosine"},
+    )
+
+    files = list(docs_path.rglob("*.md"))
+    if not files:
+        print("No markdown files found.")
+        return
+
+    print(f"Found {len(files)} markdown files")
+
+    total_chunks = 0
+
+    for file_path in files:
         text = file_path.read_text(encoding="utf-8")
-        metadata = extract_metadata(file_path, text)
-        chunks = chunk_markdown(text, chunk_size, chunk_overlap)
-        print(f"  {file_path.name}: {len(chunks)} chunks")
-        # TODO: embed chunks and upsert to vector store
+        metadata, body = extract_frontmatter(text)
+        metadata["source"] = file_path.name
 
-    print("Ingest complete.")
+        if "tags" in metadata and isinstance(metadata["tags"], list):
+            metadata["tags"] = ",".join(metadata["tags"])
+
+        chunks = chunk_by_heading(body, max_chars=chunk_size)
+        if not chunks:
+            continue
+
+        print(f"{file_path.name}: {len(chunks)} chunks")
+
+        # chunk_ids = [
+        #     "chunk_" + hashlib.sha256(f"{file_path}:{i}".encode()).hexdigest()[:16]
+        #     for i in range(len(chunks))
+        # ]
+
+        chunk_ids = [make_chunk_id(str(file_path), i) for i in range(len(chunks))]
+
+        embeddings = await embed_in_batches(chunks)
+
+        collection.upsert(
+            ids=chunk_ids,
+            embeddings=embeddings,
+            documents=chunks,
+            metadatas=[{**metadata, "index": i} for i in range(len(chunks))]
+        )
+
+        total_chunks += len(chunks)
+
+    print(f"\n✅ Total chunks: {total_chunks}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest docs into the vector store")
-    parser.add_argument("--path", type=Path, required=True, help="Directory containing .md files")
-    parser.add_argument("--chunk-size", type=int, default=512)
-    parser.add_argument("--chunk-overlap", type=int, default=64)
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--path", type=Path, required=True)
+    parser.add_argument("--chunk-size", type=int, default=800)
+
     args = parser.parse_args()
 
-    asyncio.run(ingest_directory(args.path, args.chunk_size, args.chunk_overlap))
+    if not args.path.exists():
+        print("Invalid path")
+        return
+
+    asyncio.run(ingest_directory(args.path, args.chunk_size))
 
 
 if __name__ == "__main__":

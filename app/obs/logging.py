@@ -1,31 +1,33 @@
-"""
-Structured logging setup.
-
-All log lines must include session_id, trace_id, user_id when available.
-Use structlog's context vars for request-scoped fields.
-"""
+"""Structured logging configuration using structlog."""
 import logging
 import sys
 
 import structlog
 
+from app.settings import settings
+
 
 def configure_logging() -> None:
-    structlog.configure(
-        processors=[
-            structlog.contextvars.merge_contextvars,
-            structlog.processors.add_log_level,
-            structlog.processors.TimeStamper(fmt="iso"),
-            structlog.processors.JSONRenderer(),
-        ],
-        wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
-        context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
+    """Set up structlog with JSON output for production, pretty for dev."""
+    log_level = getattr(logging, settings.log_level.upper(), logging.INFO)
+
+    logging.basicConfig(
+        format="%(message)s",
+        stream=sys.stdout,
+        level=log_level,
     )
 
+    processors: list = [  # type: ignore[type-arg]
+        structlog.contextvars.merge_contextvars,
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.dev.ConsoleRenderer() if settings.app_env == "development"
+        else structlog.processors.JSONRenderer(),
+    ]
 
-# Usage in request handlers:
-#   import structlog
-#   log = structlog.get_logger()
-#   structlog.contextvars.bind_contextvars(session_id=session_id, trace_id=trace_id)
-#   log.info("pipeline_started", user_message_len=len(message))
+    structlog.configure(
+        processors=processors,  # type: ignore[arg-type]
+        wrapper_class=structlog.make_filtering_bound_logger(log_level),
+        context_class=dict,
+        logger_factory=structlog.PrintLoggerFactory(),
+    )

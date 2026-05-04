@@ -1,3 +1,4 @@
+"""Application settings — loaded from .env via pydantic-settings."""
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,6 +17,8 @@ class Settings(BaseSettings):
 
     llm_timeout_seconds: int = 30
     tool_timeout_seconds: int = 10
+
+    score_threshold: float = 0.4  # discard RAG chunks below this similarity
 
 
 settings = Settings()

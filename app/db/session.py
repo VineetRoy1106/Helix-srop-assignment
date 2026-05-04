@@ -1,3 +1,4 @@
+"""Async SQLAlchemy engine, session factory, and DB initialiser."""
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.settings import settings
@@ -7,13 +8,14 @@ AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
 async def init_db() -> None:
-    """Create all tables. In production, use Alembic migrations instead."""
-    from app.db.models import Base
+    """Create all tables on startup. Use Alembic for production migrations."""
+    from app.db.models import Base  # local import to avoid circular deps
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
 
-async def get_db():
-    """FastAPI dependency — yields an async session."""
+async def get_db() -> AsyncSession:  # type: ignore[return]
+    """FastAPI dependency — yields one async session per request."""
     async with AsyncSessionLocal() as session:
-        yield session
+        yield session  # type: ignore[misc]
