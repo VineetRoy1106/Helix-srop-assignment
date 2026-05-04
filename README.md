@@ -1,76 +1,170 @@
 # Helix SROP — AI Support Concierge
 
-> **Stateful RAG Orchestration Pipeline** — ServiceHive GenAI Engineer Take-Home
+> **Stateful RAG Orchestration Pipeline** — ServiceHive GenAI Engineer Assignment
+
+A production-grade AI support chatbot backend built with FastAPI, Google ADK, ChromaDB, and SQLite. Routes user queries intelligently between specialized AI agents using LLM-based routing (not string parsing).
 
 ---
 
-## Setup (< 5 minutes)
+## Demo
+
+> Full walkthrough video: [Loom Video Link]
+
+---
+
+## Architecture
+
+```
+User Request
+     │
+     ▼
+FastAPI (REST API)
+     │
+     ▼
+┌─────────────────────────────────────┐
+│         SROP Pipeline               │
+│  1. Load SessionState from SQLite   │
+│  2. Inject history + context        │
+│  3. Run ADK Root Agent              │
+│  4. Collect events + traces         │
+│  5. Save state back to SQLite       │
+└──────────────┬──────────────────────┘
+               │ ADK AgentTool routing (LLM decides)
+    ┌──────────┼──────────┬────────────┐
+    ▼          ▼          ▼            ▼
+Knowledge   Account   Escalation   Guardrail
+ Agent      Agent      Agent       (E5)
+(RAG +     (builds,  (tickets,
+ChromaDB)   status)   SQLite)
+    │
+Cross-encoder
+Reranker (E4)
+    │
+ChromaDB
+(sentence-transformers
+ embeddings)
+```
+
+---
+
+## Features
+
+| Feature | Details |
+|---|---|
+| Multi-agent routing | Google ADK `AgentTool` — LLM decides, no string parsing |
+| RAG pipeline | ChromaDB + `all-MiniLM-L6-v2` embeddings |
+| Reranking (E4) | Cross-encoder conditional reranking (≥3 chunks) |
+| State persistence | SQLite — survives server restarts |
+| Observability | Full trace per turn — tool calls, chunk IDs, latency |
+| Streaming SSE (E3) | Word-by-word token streaming |
+| Idempotency (E1) | `Idempotency-Key` header — cached response replay |
+| Escalation (E2) | Creates support tickets in DB |
+| Guardrails (E5) | Off-topic refusal + PII redaction in traces |
+| Docker (E6) | `Dockerfile` + `docker-compose.yml` |
+| Eval harness (E7) | Routing accuracy report script |
+
+---
+
+## Setup (under 5 minutes)
 
 ### Prerequisites
 - Python 3.11+
-- [uv](https://github.com/astral-sh/uv) (`pip install uv`)
+- [uv](https://github.com/astral-sh/uv) — `pip install uv`
 - Google API key from [AI Studio](https://aistudio.google.com/app/apikey)
 
 ### Steps
 
 ```bash
-# 1. Clone and enter the repo
-git clone <your-repo-url>
+# 1. Clone the repo
+git clone https://github.com/YOUR_USERNAME/helix-srop.git
 cd helix-srop
 
 # 2. Install dependencies
 uv sync
-# or: pip install -e ".[dev]"
 
 # 3. Configure environment
 cp .env.example .env
 # Edit .env — set GOOGLE_API_KEY=your-key-here
 
-# 4. Ingest documentation into ChromaDB
+# 4. Ingest documentation into ChromaDB (one-time)
 python -m app.rag.ingest --path docs/
 
 # 5. Start the server
 uvicorn app.main:app --reload
 ```
 
-Open **http://localhost:8000/docs** to use the Swagger UI.
+Open **http://localhost:8000/docs** for Swagger UI.
 
 ---
 
-## Quick Test (curl)
+## API Reference
 
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/healthz` | Health check |
+| `POST` | `/v1/sessions` | Create session |
+| `POST` | `/v1/chat/{session_id}` | Send message, get reply |
+| `GET` | `/v1/traces/{trace_id}` | Fetch turn debug trace |
+| `POST` | `/v1/stream/{session_id}` | Streaming SSE response (E3) |
+
+### Create Session
 ```bash
-# Create a session
-SESSION=$(curl -s -X POST localhost:8000/v1/sessions \
+curl -X POST http://localhost:8000/v1/sessions \
   -H "Content-Type: application/json" \
-  -d '{"user_id": "u_demo", "plan_tier": "pro"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['session_id'])")
+  -d '{"user_id": "u_demo", "plan_tier": "pro"}'
+```
 
-# Knowledge question → KnowledgeAgent (RAG)
-curl -s -X POST localhost:8000/v1/chat/$SESSION \
+### Send Message
+```bash
+curl -X POST http://localhost:8000/v1/chat/{session_id} \
   -H "Content-Type: application/json" \
-  -d '{"content": "How do I rotate a deploy key?"}' | python3 -m json.tool
+  -d '{"content": "How do I rotate a deploy key?"}'
+```
 
-# Account question → AccountAgent
-curl -s -X POST localhost:8000/v1/chat/$SESSION \
+### Idempotency (E1)
+```bash
+# Send twice with same key — second returns cached response instantly
+curl -X POST http://localhost:8000/v1/chat/{session_id} \
   -H "Content-Type: application/json" \
-  -d '{"content": "Show me my last 3 failed builds"}' | python3 -m json.tool
+  -H "Idempotency-Key: my-unique-key-001" \
+  -d '{"content": "What is my account status?"}'
+```
 
-# Fetch trace
-TRACE_ID=<trace_id from above response>
-curl -s localhost:8000/v1/traces/$TRACE_ID | python3 -m json.tool
+### Streaming (E3)
+```bash
+curl -X POST http://localhost:8000/v1/stream/{session_id} \
+  -H "Content-Type: application/json" \
+  -d '{"content": "How do I rotate a deploy key?"}'
 ```
 
 ---
 
-## Run Tests
+## Running Tests
 
 ```bash
-pytest -q
+# Run all tests
+uv run pytest -q
+
+# Expected output
+# 13 passed
 ```
 
 ---
 
-## Docker (Extension E6)
+## Eval Harness (E7)
+
+```bash
+# Make sure server is running first
+python eval/run_eval.py --base-url http://localhost:8000
+
+# Output example:
+# Routing accuracy: 9/10 (90%)
+# Result: ✅ PASS (threshold: 80%)
+```
+
+---
+
+## Docker (E6)
 
 ```bash
 docker compose up --build
@@ -79,116 +173,82 @@ docker compose up --build
 
 ---
 
-## Architecture
+## Extensions Completed
 
-```
-POST /v1/chat/{session_id}
-         │
-         ▼
-┌──────────────────────────────────┐
-│  SROP Pipeline (app/srop/)       │
-│  1. Load SessionState from DB    │
-│  2. Inject state into instruction│
-│  3. Run ADK root agent           │
-│  4. Extract events (routing,     │
-│     tool calls, chunk IDs)       │
-│  5. Write AgentTrace to DB       │
-│  6. Save updated SessionState    │
-└────────────┬─────────────────────┘
-             │  routes via ADK AgentTool
-    ┌────────┼────────┬──────────────┐
-    ▼        ▼        ▼              ▼
-Knowledge  Account  Escalation    (smalltalk
- Agent     Agent    Agent (E2)    handled by
-(search_  (builds,  (tickets)      root)
- docs)    status)
-    │
- ChromaDB  App DB (SQLite)
-(doc chunks) (sessions, messages,
-              agent_traces, tickets)
-```
+| Extension | Points | Description |
+|---|---|---|
+| E1 — Idempotency | 6 pts | `Idempotency-Key` header; cached response without re-running LLM |
+| E2 — Escalation Agent | 5 pts | Creates tickets in DB; ticket IDs tracked in SessionState |
+| E3 — Streaming SSE | 5 pts | `POST /v1/stream/{session_id}` streams tokens word by word |
+| E4 — LLM Reranker | 4 pts | Cross-encoder reranking when ≥3 chunks returned (local, no API) |
+| E5 — Guardrails | 4 pts | Off-topic refusal before LLM; PII redacted from traces |
+| E6 — Docker | 3 pts | `Dockerfile` + `docker-compose.yml` |
+| E7 — Eval Harness | 3 pts | `eval/run_eval.py` — routing accuracy report |
 
 ---
 
 ## Design Decisions
 
-### State persistence — Pattern 3 (system prompt injection)
+### State Persistence — Pattern 3 (System Prompt Injection)
+SessionState stored as JSON in `sessions.state` SQLite column. Loaded each turn and injected into the root agent instruction alongside recent message history. Survives any process restart — SQLite is the single source of truth.
 
-**Choice:** Load `SessionState` from the `sessions.state` JSON column each turn and inject it into the root agent's instruction. After the turn, save the updated state back to DB.
+**Trade-off:** Agent doesn't see full conversation in its context window — only last 3 turns and metadata. For most support workflows this is fine. Full hydration would be better for complex multi-step debugging.
 
-**Why:** Simplest implementation that fully satisfies the requirement. No custom ADK session service needed. State survives restarts because SQLite is the single source of truth. Each turn's context window stays small since we only pass 5 fields, not full message history.
+### Chunking — Heading-Aware with Sentence Fallback
+Split Markdown on `##`/`###` headings, sub-chunk long sections by sentence. Keeps chunks topically coherent. Stable SHA-256 chunk IDs ensure re-ingest is idempotent.
 
-**Trade-off:** The agent doesn't see prior conversation turns unless they're in the current message. For most support workflows this is fine — users re-state context naturally. Full message history hydration (Pattern 2) would be better for complex multi-step debugging conversations.
+### Embeddings — Local sentence-transformers
+Uses `all-MiniLM-L6-v2` for both ingest and query — no API quota issues. Same model at both ends ensures embedding space consistency.
 
-### Chunking strategy — heading-aware with sentence fallback
+### Reranking — Cross-Encoder (Conditional)
+`cross-encoder/ms-marco-MiniLM-L-6-v2` reranks ChromaDB results when ≥3 chunks returned. Local model, zero API cost, significantly improves answer quality.
 
-Split Markdown on `##`/`###` headings; sub-chunk long sections by sentence with overlap.
-
-**Why:** The `docs/` folder is Markdown with clear heading structure. Heading-aware chunks stay topically coherent — a chunk about "Rotating Deploy Keys" only contains deploy-key content, not adjacent topics. Sentence-aware fallback handles the rare very long section without breaking mid-sentence.
-
-**Trade-off:** Chunk sizes vary (50–800 chars). Fixed-size would be more uniform but breaks mid-sentence frequently.
-
-### Vector store — ChromaDB
-
-ChromaDB with cosine similarity and `PersistentClient`. Simple, zero-config, persists to disk.
-
-### Embedding model — Google text-embedding-004 (768d)
-
-Same model used at ingest and query time (different task types: `retrieval_document` vs `retrieval_query`). Free tier available; high quality for technical docs.
+### Cosine Similarity
+ChromaDB returns cosine distance ∈ [0, 2]. Correctly converted to similarity: `score = 1 - distance/2`.
 
 ---
 
-## API Reference
+## Project Structure
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| `POST` | `/v1/sessions` | Create session (`{user_id, plan_tier}`) → `{session_id}` |
-| `POST` | `/v1/chat/{session_id}` | Send message → `{reply, routed_to, trace_id}` |
-| `GET`  | `/v1/traces/{trace_id}` | Fetch turn debug trace |
-| `GET`  | `/healthz` | Health check |
+```
+helix-srop/
+├── app/
+│   ├── main.py                    # FastAPI app + lifespan
+│   ├── settings.py                # Pydantic settings from .env
+│   ├── api/
+│   │   ├── routes_sessions.py     # POST /v1/sessions
+│   │   ├── routes_chat.py         # POST /v1/chat/{session_id}
+│   │   ├── routes_traces.py       # GET /v1/traces/{trace_id}
+│   │   ├── routes_stream.py       # POST /v1/stream/{session_id} (E3)
+│   │   └── errors.py              # RFC 7807 error responses
+│   ├── agents/
+│   │   ├── orchestrator.py        # Root + 3 sub-agents (ADK)
+│   │   └── tools/
+│   │       ├── search_docs.py     # RAG tool (KnowledgeAgent)
+│   │       ├── account_tools.py   # Mock account tools
+│   │       └── escalation_tools.py # create_ticket (E2)
+│   ├── db/
+│   │   ├── models.py              # SQLAlchemy models
+│   │   └── session.py             # Async engine + get_db
+│   ├── rag/
+│   │   ├── ingest.py              # CLI ingest pipeline
+│   │   └── reranker.py            # Cross-encoder reranker (E4)
+│   ├── srop/
+│   │   ├── pipeline.py            # Core turn pipeline
+│   │   └── state.py               # SessionState schema
+│   └── obs/
+│       └── logging.py             # Structlog configuration
+├── eval/
+│   └── run_eval.py                # E7 eval harness
+├── tests/
+│   ├── conftest.py                # Fixtures + mock_adk
+│   ├── test_api.py                # Integration tests
+│   └── test_retriever.py          # Unit tests (chunking + RAG)
+├── docs/                          # Helix product documentation
+├── Dockerfile                     # E6
+├── docker-compose.yml             # E6
+├── pyproject.toml
+├── .env.example
+└── README.md
+```
 
-**Headers:**
-- `Idempotency-Key` (optional) on `/v1/chat` — replay returns original response
-
----
-
-## Extensions Completed
-
-- **E1 — Idempotency** (6 pts): `Idempotency-Key` header; cached response returned without re-running pipeline; race condition handled via `IntegrityError`
-- **E2 — Escalation agent** (5 pts): third sub-agent with `create_ticket` tool; ticket IDs stored in `SessionState.open_ticket_ids`; writes to `tickets` DB table
-- **E5 — Guardrails** (4 pts): off-topic requests refused before hitting LLM; PII redacted from trace logs
-- **E6 — Docker** (3 pts): `Dockerfile` + `docker-compose.yml`; `docker compose up` starts everything
-
----
-
-## Known Limitations
-
-- Account tools return mock data (as permitted by the assignment)
-- ADK event API for extracting `tool_call`/`tool_result` events may need minor adjustments depending on the installed `google-adk` version
-- No streaming SSE (E3) — would require switching to SSE response type in the chat route
-
----
-
-## What I'd Do With More Time
-
-- Implement Pattern 2 (full message history hydration) for richer multi-turn context
-- Add E3 streaming SSE and E4 LLM reranker
-- Add Alembic migrations for production DB schema evolution
-- Load-test with locust to validate async performance under concurrency
-
----
-
-## Time Spent
-
-| Phase | Time |
-|-------|------|
-| Reading all docs + architecture planning | 45 min |
-| DB models + FastAPI boilerplate | 30 min |
-| RAG ingest + search_docs | 40 min |
-| ADK agents (orchestrator + 3 sub-agents) | 45 min |
-| Pipeline (state, tracing, timeout) | 50 min |
-| API routes (sessions, chat, traces) | 25 min |
-| Tests + conftest | 30 min |
-| Extensions (E1, E2, E5, E6) | 40 min |
-| README + .env.example | 20 min |
-| **Total** | **~5h 45min** |
